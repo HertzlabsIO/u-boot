@@ -1,0 +1,47 @@
+/*
+ * LampSystem: own U-Boot proper packed for chain-loading from the stock U-Boot
+ * (experiment B-E1, RAM only). `bootm` on RISC-V enters the "kernel" with
+ * a0 = hart id, a1 = DTB: the same contract OpenSBI gives U-Boot proper, so the
+ * new U-Boot (OF_BOARD) takes this fdt as its control DT. Load = CONFIG_TEXT_BASE.
+ */
+/dts-v1/;
+
+/ {
+	description = "LampSystem U-Boot @UBOOT@ (chain-load into RAM, not for flash)";
+	#address-cells = <1>;
+
+	images {
+		uboot {
+			description = "U-Boot proper @UBOOT@ (u-boot-nodtb.bin)";
+			data = /incbin/("chain-u-boot.bin");
+			type = "kernel";
+			arch = "riscv";
+			os = "linux";
+			compression = "none";
+			load = <0x40200000>;
+			entry = <0x40200000>;
+			hash-1 {
+				algo = "sha256";
+			};
+		};
+		fdt {
+			description = "control DT: Mars CM Lite + u-boot.dtsi + FIT key (dev)";
+			data = /incbin/("chain-ctl.dtb");
+			type = "flat_dt";
+			arch = "riscv";
+			compression = "none";
+			hash-1 {
+				algo = "sha256";
+			};
+		};
+	};
+
+	configurations {
+		default = "chain";
+		chain {
+			description = "own U-Boot proper on the running OpenSBI";
+			kernel = "uboot";
+			fdt = "fdt";
+		};
+	};
+};

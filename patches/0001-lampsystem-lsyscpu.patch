@@ -1,0 +1,300 @@
+diff --git a/board/starfive/visionfive2/Kconfig b/board/starfive/visionfive2/Kconfig
+index b4bf5967..daa6000a 100644
+--- a/board/starfive/visionfive2/Kconfig
++++ b/board/starfive/visionfive2/Kconfig
+@@ -23,6 +23,21 @@ config SPL_TEXT_BASE
+ config SPL_OPENSBI_LOAD_ADDR
+ 	default 0x80000000
+ 
++config LAMPSYSTEM
++	bool "LampSystem additions (lsyscpu: vdd_cpu check + PLL0 1.5 GHz)"
++	depends on DM_I2C && OF_LIBFDT
++	help
++	  Command lsyscpu and /chosen/lampsystem,{cpu-mhz,cpu-fallback,uboot}
++	  in the OS DT.
++
++config LAMPSYSTEM_BUILD_ID
++	string "LampSystem build id (sha256 of patches, fragments, env)"
++	depends on LAMPSYSTEM
++	default "unknown"
++	help
++	  Set by lampsystem/boot/uboot/mkuboot.sh; goes to
++	  /chosen/lampsystem,uboot after the version.
++
+ config BOARD_SPECIFIC_OPTIONS # dummy
+ 	def_bool y
+ 	select STARFIVE_JH7110
+diff --git a/board/starfive/visionfive2/Makefile b/board/starfive/visionfive2/Makefile
+index 97c25a2f..6f076967 100644
+--- a/board/starfive/visionfive2/Makefile
++++ b/board/starfive/visionfive2/Makefile
+@@ -6,3 +6,6 @@
+ obj-y	:= starfive_visionfive2.o
+ obj-$(CONFIG_XPL_BUILD) += spl.o
+ obj-$(CONFIG_ID_EEPROM) += visionfive2-i2c-eeprom.o
++ifndef CONFIG_XPL_BUILD
++obj-$(CONFIG_LAMPSYSTEM) += lamp_cpu.o
++endif
+diff --git a/board/starfive/visionfive2/lamp_cpu.c b/board/starfive/visionfive2/lamp_cpu.c
+new file mode 100644
+index 00000000..dc232941
+--- /dev/null
++++ b/board/starfive/visionfive2/lamp_cpu.c
+@@ -0,0 +1,219 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * LampSystem: CPU clock of JH7110 in U-Boot proper (command `lsyscpu`).
++ *
++ * SPL (mainline, as is) leaves PLL0 = 1 GHz and vdd_cpu (AXP15060 DCDC2) at
++ * whatever the PMIC or an earlier stage set. `lsyscpu 1500`:
++ *   1. vdd_cpu: 1.04..1.06 V is kept; anything else -> DCDC2 = 1.04 V (keep
++ *      bit 7), read back, must be 1.04..1.06 V;
++ *   2. PLL0 must be in the state SPL leaves (integer mode, fbdiv 125,
++ *      postdiv1 /1, prediv 3 or 2), cpu_core divider 1, cpu_bus divider 2;
++ *   3. cpu_root -> osc, PLL0 power down, prediv 2, power up, wait,
++ *      cpu_root -> PLL0 (same order as SPL and the Linux PLL0 notifier).
++ * Any check that fails leaves the clock as it was and returns failure:
++ * the boot script then boots at 1 GHz and says so.
++ * `lsyscpu 1000` goes back to prediv 3 (voltage stays). `lsyscpu` prints
++ * the state.
++ *
++ * The OS DT gets (ft_board_setup, informational, never fails bootm):
++ *   /chosen/lampsystem,cpu-mhz      the clock as read from the registers;
++ *   /chosen/lampsystem,cpu-fallback = <1> when the boot logic booted the slot
++ *                                   again at 1 GHz after bootm returned at
++ *                                   1.5 GHz (env lsys_cpufb = 1, AD-86);
++ *   /chosen/lampsystem,uboot        "<version> <sha256 of patches, Kconfig
++ *                                   fragments and built-in env>" (AD-89).
++ *
++ * Network clocks (gmac0_gtxclk, usb_125m) also come from PLL0; this U-Boot
++ * has no network or USB, and FreeBSD sets them itself.
++ */
++
++#include <command.h>
++#include <dm.h>
++#include <env.h>
++#include <i2c.h>
++#include <log.h>
++#include <vsprintf.h>
++#include <asm/io.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/libfdt.h>
++#include <fdt_support.h>
++#include <version.h>
++
++#include "lamp_cpu.h"
++
++#define SYS_CRG			0x13020000UL
++#define CLK_CPU_ROOT		(SYS_CRG + 0x00)	/* mux, bit 24: 0 osc, 1 pll0 */
++#define CLK_CPU_CORE		(SYS_CRG + 0x04)	/* divider [2:0] */
++#define CLK_CPU_BUS		(SYS_CRG + 0x08)	/* divider [1:0] */
++#define CPU_ROOT_MUX		GENMASK(29, 24)
++#define CPU_ROOT_PLL0		BIT(24)
++
++#define SYS_SYSCON		0x13030000UL
++#define PLL0_R18		(SYS_SYSCON + 0x18)	/* dacpd bit 24, dsmpd bit 25 */
++#define PLL0_R1C		(SYS_SYSCON + 0x1c)	/* fbdiv [11:0] */
++#define PLL0_R20		(SYS_SYSCON + 0x20)	/* pd bit 27, postdiv1 [29:28] */
++#define PLL0_R24		(SYS_SYSCON + 0x24)	/* prediv [5:0] */
++#define PLL0_DACPD		BIT(24)
++#define PLL0_DSMPD		BIT(25)
++#define PLL0_FBDIV		GENMASK(11, 0)
++#define PLL0_PD			BIT(27)
++#define PLL0_POSTDIV1		GENMASK(29, 28)
++#define PLL0_PREDIV		GENMASK(5, 0)
++
++#define PMIC_BUS		5
++#define PMIC_ADDR		0x36
++#define PMIC_DCDC2		0x14
++#define DCDC2_VSEL		0x7f
++#define DCDC2_1V04		0x36	/* 0.50 V + 54 * 10 mV */
++#define DCDC2_1V06		0x38	/* highest value we accept as set (vendor bin) */
++
++#define OSC_MHZ			24
++
++static int lamp_cpu_mhz;	/* last result; 0 = not measured yet */
++static const char *lamp_cpu_why = "not set";
++
++static unsigned int pll0_mhz(void)
++{
++	u32 fb = readl((void *)PLL0_R1C) & PLL0_FBDIV;
++	u32 pre = readl((void *)PLL0_R24) & PLL0_PREDIV;
++	u32 post = 1U << ((readl((void *)PLL0_R20) & PLL0_POSTDIV1) >> 28);
++
++	if (!pre)
++		return 0;
++	return OSC_MHZ * fb / (pre * post);
++}
++
++unsigned int lamp_cpu_now_mhz(void)
++{
++	u32 div = readl((void *)CLK_CPU_CORE) & GENMASK(2, 0);
++
++	if (!(readl((void *)CLK_CPU_ROOT) & CPU_ROOT_PLL0))
++		return OSC_MHZ / (div ? div : 1);
++	return pll0_mhz() / (div ? div : 1);
++}
++
++static int vdd_cpu_1v04(void)
++{
++	struct udevice *dev;
++	int v, ret;
++
++	ret = i2c_get_chip_for_busnum(PMIC_BUS, PMIC_ADDR, 1, &dev);
++	if (ret)
++		return ret;
++	v = dm_i2c_reg_read(dev, PMIC_DCDC2);
++	if (v < 0)
++		return v;
++	/* 1.04..1.06 V (already set, maybe by a vendor bin): keep, never lower */
++	if ((v & DCDC2_VSEL) < DCDC2_1V04 || (v & DCDC2_VSEL) > DCDC2_1V06) {
++		ret = dm_i2c_reg_write(dev, PMIC_DCDC2,
++				       (v & ~DCDC2_VSEL) | DCDC2_1V04);
++		if (ret)
++			return ret;
++		/* 0.90 -> 1.04 V; ramp rate of AXP15060 not documented, be generous */
++		mdelay(2);
++	}
++	v = dm_i2c_reg_read(dev, PMIC_DCDC2);
++	if (v < 0)
++		return v;
++	return (v & DCDC2_VSEL) >= DCDC2_1V04 &&
++	       (v & DCDC2_VSEL) <= DCDC2_1V06 ? 0 : -EIO;
++}
++
++/* PLL0 in the state SPL leaves it, apart from prediv; CPU running from it */
++static bool pll0_known(void)
++{
++	u32 r18 = readl((void *)PLL0_R18);
++
++	return (readl((void *)CLK_CPU_ROOT) & CPU_ROOT_MUX) == CPU_ROOT_PLL0 &&
++	       (r18 & PLL0_DACPD) && (r18 & PLL0_DSMPD) &&
++	       (readl((void *)PLL0_R1C) & PLL0_FBDIV) == 125 &&
++	       !(readl((void *)PLL0_R20) & PLL0_POSTDIV1) &&
++	       !(readl((void *)PLL0_R20) & PLL0_PD) &&
++	       (readl((void *)CLK_CPU_CORE) & GENMASK(2, 0)) == 1 &&
++	       (readl((void *)CLK_CPU_BUS) & GENMASK(1, 0)) == 2;
++}
++
++static void pll0_prediv(u32 prediv)
++{
++	clrbits_le32((void *)CLK_CPU_ROOT, CPU_ROOT_MUX);	/* cpu_root = osc */
++	udelay(1);
++	setbits_le32((void *)PLL0_R20, PLL0_PD);
++	clrsetbits_le32((void *)PLL0_R24, PLL0_PREDIV, prediv);
++	clrbits_le32((void *)PLL0_R20, PLL0_PD);
++	/* no lock bit is documented; SPL does not wait, Linux neither */
++	mdelay(10);
++	clrsetbits_le32((void *)CLK_CPU_ROOT, CPU_ROOT_MUX, CPU_ROOT_PLL0);
++	udelay(1);
++}
++
++int lamp_cpu_set(unsigned int mhz)
++{
++	u32 want, pre;
++
++	if (mhz != 1500 && mhz != 1000)
++		return -EINVAL;
++	want = mhz == 1500 ? 2 : 3;
++	if (!pll0_known()) {
++		lamp_cpu_why = "unknown PLL0/cpu_core state";
++		goto out;
++	}
++	pre = readl((void *)PLL0_R24) & PLL0_PREDIV;
++	if (pre != 2 && pre != 3) {
++		lamp_cpu_why = "unknown PLL0 prediv";
++		goto out;
++	}
++	if (mhz == 1500 && vdd_cpu_1v04()) {
++		lamp_cpu_why = "vdd_cpu 1.04 V not confirmed";
++		goto out;
++	}
++	if (pre != want)
++		pll0_prediv(want);
++	lamp_cpu_why = "ok";
++out:
++	lamp_cpu_mhz = lamp_cpu_now_mhz();
++	return lamp_cpu_mhz == mhz ? 0 : -EIO;
++}
++
++/* informational: a failure is logged, never fails bootm */
++int lamp_cpu_fdt_fixup(void *blob)
++{
++	int off = fdt_find_or_add_subnode(blob, 0, "chosen");
++	int ret = off;
++
++	if (off >= 0)
++		ret = fdt_setprop_u32(blob, off, "lampsystem,cpu-mhz",
++				      lamp_cpu_now_mhz());
++	if (!ret && env_get_yesno("lsys_cpufb") == 1)
++		ret = fdt_setprop_u32(blob, off, "lampsystem,cpu-fallback", 1);
++	if (!ret)
++		ret = fdt_setprop_string(blob, off, "lampsystem,uboot",
++					 PLAIN_VERSION " " CONFIG_LAMPSYSTEM_BUILD_ID);
++	if (ret < 0)
++		printf("!!! /chosen/lampsystem,*: %s\n", fdt_strerror(ret));
++	return 0;
++}
++
++static int do_lsyscpu(struct cmd_tbl *cmdtp, int flag, int argc,
++		      char *const argv[])
++{
++	unsigned int mhz;
++	int ret;
++
++	if (argc < 2) {
++		printf("cpu %u MHz, pll0 %u MHz, last: %s\n",
++		       lamp_cpu_now_mhz(), pll0_mhz(), lamp_cpu_why);
++		return CMD_RET_SUCCESS;
++	}
++	mhz = dectoul(argv[1], NULL);
++	ret = lamp_cpu_set(mhz);
++	printf("%scpu %u MHz (%s)\n", ret ? "!!! " : "", lamp_cpu_now_mhz(),
++	       lamp_cpu_why);
++	return ret ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
++}
++
++U_BOOT_CMD(lsyscpu, 2, 0, do_lsyscpu,
++	   "LampSystem: CPU clock (PLL0) with vdd_cpu check",
++	   "        - show\n"
++	   "lsyscpu 1500 - vdd_cpu 1.04 V (checked), then PLL0 1.5 GHz\n"
++	   "lsyscpu 1000 - PLL0 back to 1 GHz");
+diff --git a/board/starfive/visionfive2/lamp_cpu.h b/board/starfive/visionfive2/lamp_cpu.h
+new file mode 100644
+index 00000000..dd08a9e2
+--- /dev/null
++++ b/board/starfive/visionfive2/lamp_cpu.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef LAMP_CPU_H
++#define LAMP_CPU_H
++
++unsigned int lamp_cpu_now_mhz(void);
++int lamp_cpu_set(unsigned int mhz);
++int lamp_cpu_fdt_fixup(void *blob);
++
++#endif
+diff --git a/board/starfive/visionfive2/starfive_visionfive2.c b/board/starfive/visionfive2/starfive_visionfive2.c
+index 97f40715..c9b72ae6 100644
+--- a/board/starfive/visionfive2/starfive_visionfive2.c
++++ b/board/starfive/visionfive2/starfive_visionfive2.c
+@@ -13,6 +13,7 @@
+ #include <asm/io.h>
+ #include <asm/sections.h>
+ #include <linux/bitops.h>
++#include "lamp_cpu.h"
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ #define JH7110_L2_PREFETCHER_BASE_ADDR		0x2030000
+@@ -103,5 +104,9 @@ int board_late_init(void)
+ 
+ int ft_board_setup(void *blob, struct bd_info *bd)
+ {
+-	return fdt_fixup_memory(blob, 0x40000000, gd->ram_size);
++	int ret = fdt_fixup_memory(blob, 0x40000000, gd->ram_size);
++
++	if (!ret && IS_ENABLED(CONFIG_LAMPSYSTEM) && !IS_ENABLED(CONFIG_XPL_BUILD))
++		ret = lamp_cpu_fdt_fixup(blob);
++	return ret;
+ }
