@@ -40,3 +40,10 @@ not produce or replace it.
 
 [RELEASES.md](RELEASES.md) lists each LampSystem release that contains this U-Boot, with the sources it was
 built from.
+
+## Source on request
+
+For at least three years after Hertzlabs last ships a product that contains this software, anyone may ask for
+its complete corresponding source code by writing to o.zhabotynskyi@hertzlabs.io. We supply it on a medium
+customarily used for software interchange for no more than our cost of physically performing the distribution.
+The same source is published here free of charge.
